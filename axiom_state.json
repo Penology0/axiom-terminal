@@ -1,0 +1,38 @@
+{
+  "kind": "execution_log",
+  "from": "portfolio_agent",
+  "in_reply_to": "msg-3-fab6479c",
+  "payload": {
+    "agent": "portfolio_agent",
+    "timestamp": "2026-06-12T20:07:09.801798+00:00",
+    "status": "EXECUTED",
+    "transaction": {
+      "from_sector": "Tech",
+      "to_sector": "Cash",
+      "requested_pct": 25,
+      "applied_pct": 20,
+      "cap_pct": 20,
+      "capped": true
+    },
+    "portfolio_before": {
+      "Tech": 40,
+      "Energy": 20,
+      "Healthcare": 15,
+      "Bonds": 15,
+      "Cash": 10
+    },
+    "portfolio_after": {
+      "Tech": 20,
+      "Energy": 20,
+      "Healthcare": 15,
+      "Bonds": 15,
+      "Cash": 30
+    },
+    "chain_of_trust": {
+      "oracle_payload_id": "3c6f80d870968899dedca3f7bb4574398d4f652d906067f15814c6dd298cdbc4",
+      "analyst_agent": "analyst_agent",
+      "analyst_timestamp": "2026-06-12T20:07:09.800532+00:00",
+      "analyst_justification": "Surprise monetary tightening compresses equity multiples; long-duration growth assets (Tech) are most rate-sensitive. Mock heuristic (no LLM key present)."
+    }
+  }
+}

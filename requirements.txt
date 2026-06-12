@@ -1,0 +1,7 @@
+# Band SDK (requires Python >= 3.11). Not yet on public PyPI; install from GitHub:
+band-sdk @ git+https://github.com/thenvoi/thenvoi-sdk-python
+
+# Live agents (Phase 1/2): Tavily news search + Claude reasoning + .env loading
+anthropic
+tavily-python
+python-dotenv

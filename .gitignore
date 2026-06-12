@@ -1,0 +1,10 @@
+# Secrets — never commit real API keys (use .env.example as the template)
+.env
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Atomic-write leftovers (portfolio agent state file)
+*.tmp
