@@ -63,6 +63,23 @@ SESSION_EXPOSURE_CAP_PCT = int(os.getenv("SESSION_EXPOSURE_CAP_PCT", "40"))
 
 FUND_MANAGER_HANDLE = os.getenv("FUND_MANAGER_HANDLE", "fund_manager")
 
+# Humans authorized to sign off on trades with a plain-text "approve"/"reject".
+# The live Band fund manager logs in as `borahhs2007`, so recognize that handle
+# explicitly alongside the configured FUND_MANAGER_HANDLE. Add more via a
+# comma-separated AUTHORIZED_APPROVERS env var. Compared after normalization
+# (see `_norm_handle`), so a leading "@" or different casing still matches.
+DEFAULT_APPROVERS = ("fund_manager", "borahhs2007")
+
+
+def _norm_handle(handle: str | None) -> str:
+    """Canonicalize a username for comparison: trim, drop leading '@', lowercase.
+
+    The Band web UI delivers the sender as e.g. '@borahhs2007' (or with stray
+    casing/whitespace); a raw '==' against the stored handle then fails. This
+    normalization is what makes plain-text approvals recognize the real human.
+    """
+    return str(handle or "").strip().lstrip("@").strip().lower()
+
 
 def _dynamic_cap(volatility_score: int) -> int:
     """Pick the per-transaction cap from the market_volatility_score (1-10)."""
@@ -400,12 +417,21 @@ class PortfolioAdapter(SimpleAdapter):
         super().__init__()
         self.fund_manager_handle = fund_manager_handle or FUND_MANAGER_HANDLE
         self.agent_name = AGENT_NAME
+        # Normalized set of handles allowed to sign off via plain text: the
+        # configured manager, the known live handles, and any AUTHORIZED_APPROVERS.
+        approvers = {self.fund_manager_handle, *DEFAULT_APPROVERS}
+        approvers.update(os.getenv("AUTHORIZED_APPROVERS", "").split(","))
+        self.fund_manager_handles = {_norm_handle(h) for h in approvers if _norm_handle(h)}
         # Session state: the book and cumulative exposure persist across messages
         # in the room and, via the append-only ledger, across process restarts.
         self.portfolio, self.session_exposure_pct = _restore_state_from_ledger()
         # Trades awaiting the fund manager's pre-trade sign-off, keyed by trade_id
         # (the proposed log's signature) -> the verified risk_payload to execute.
         self.pending_trades: dict[str, dict] = {}
+
+    def _is_fund_manager(self, sender: str | None) -> bool:
+        """True if `sender` is an authorized human approver (normalized match)."""
+        return _norm_handle(sender) in self.fund_manager_handles
 
     def _session_remaining(self) -> int:
         """Percentage points still spendable under the cumulative session cap."""
@@ -590,7 +616,7 @@ class PortfolioAdapter(SimpleAdapter):
         if (
             envelope
             and envelope.get("kind") == "approval_response"
-            and msg.sender_name == self.fund_manager_handle
+            and self._is_fund_manager(msg.sender_name)
         ):
             await self._finalize(self._handle_approval(envelope), tools, msg)
             return
@@ -600,7 +626,7 @@ class PortfolioAdapter(SimpleAdapter):
         # resolve it against the most recent PENDING_APPROVAL trade. Gated on the
         # sender being the fund manager, so agent-to-agent traffic still requires
         # the strict JSON contract (only risk_payload reaches the executor below).
-        if msg.sender_name == self.fund_manager_handle and (
+        if self._is_fund_manager(msg.sender_name) and (
             not envelope or envelope.get("kind") != "risk_payload"
         ):
             decision = _parse_text_decision(msg.content)
