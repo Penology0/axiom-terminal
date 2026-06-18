@@ -10,6 +10,8 @@ import {
   Quote,
   ShieldCheck,
   TriangleAlert,
+  UserCheck,
+  UserX,
   Zap,
   type LucideIcon,
 } from "lucide-react";
@@ -115,26 +117,90 @@ export default async function AxiomTerminal() {
   const { transaction: tx, portfolio_after, portfolio_before } = payload;
   const trust = payload.chain_of_trust;
 
-  // Non-trade envelopes (CHAIN_REJECTED / NO_ACTION) carry no transaction or
-  // before/after book — the executor refused to trade. Render the refusal
-  // rather than crashing on missing fields.
+  // Pre-trade human approval gate (Phase 4): a material reallocation is HELD as
+  // PENDING_APPROVAL — the book has NOT moved — until the fund manager signs
+  // off. Surface exactly what will execute, gated behind a human.
+  if (payload.status === "PENDING_APPROVAL" && payload.preview) {
+    return (
+      <main className="mx-auto w-full max-w-3xl flex-1 px-5 pb-20 sm:px-8">
+        <header className="flex items-center justify-between border-b border-white/[0.06] py-7">
+          <div>
+            <h1 className="bg-gradient-to-r from-white via-zinc-200 to-zinc-400 bg-clip-text text-xl font-semibold tracking-tight text-transparent">
+              Axiom Terminal
+            </h1>
+            <p className="font-mono text-[11px] uppercase tracking-[0.3em] text-amber-400/80">
+              Awaiting Human Sign-off
+            </p>
+          </div>
+          <div className="flex items-center gap-2 rounded-md border border-amber-400/25 bg-amber-400/[0.08] px-3 py-1.5">
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+            <span className="font-mono text-xs font-medium uppercase tracking-wider text-amber-300">
+              Pending Approval
+            </span>
+          </div>
+        </header>
+
+        <Panel className="mt-6 border-amber-400/20">
+          <div className="flex items-start gap-3">
+            <UserCheck className="mt-0.5 shrink-0 text-amber-400" size={22} />
+            <div>
+              <h2 className="font-mono text-sm uppercase tracking-widest text-amber-200">
+                Material trade held for fund-manager sign-off
+              </h2>
+              <p className="mt-2 text-sm leading-relaxed text-zinc-400">
+                {payload.reason ??
+                  "This reallocation exceeds the materiality threshold and will not execute until a human approves it."}
+              </p>
+              {payload.trade_id && (
+                <code className="mt-3 inline-block truncate rounded-md border border-white/[0.06] bg-black/40 px-2.5 py-1.5 font-mono text-[10px] text-amber-200/80">
+                  trade_id {payload.trade_id}
+                </code>
+              )}
+            </div>
+          </div>
+        </Panel>
+
+        {/* The throttle preview: exactly what WILL execute once approved. */}
+        <div className="mt-6">
+          <RiskThrottle tx={payload.preview} />
+        </div>
+
+        <footer className="mt-8 text-center font-mono text-[10px] uppercase tracking-[0.3em] text-zinc-700">
+          The book has not moved · awaiting {trust?.approval?.trade_id ? "sign-off" : "human approval"}
+        </footer>
+      </main>
+    );
+  }
+
+  // Other non-trade envelopes (CHAIN_REJECTED / NO_ACTION / REJECTED_BY_HUMAN)
+  // carry no transaction or before/after book — the executor did not trade.
+  // Render the outcome rather than crashing on missing fields.
   if (!tx || !portfolio_after || !portfolio_before) {
+    const vetoed = payload.status === "REJECTED_BY_HUMAN";
+    const title = vetoed
+      ? "Vetoed by Fund Manager — No Trade"
+      : payload.status === "CHAIN_REJECTED"
+        ? "Chain Verification Failed — No Trade"
+        : "No Action — No Trade";
     return (
       <main className="flex flex-1 items-center justify-center px-6">
         <Panel className="max-w-lg text-center">
-          <TriangleAlert className="mx-auto mb-4 text-amber-400" size={28} />
+          {vetoed ? (
+            <UserX className="mx-auto mb-4 text-rose-400" size={28} />
+          ) : (
+            <TriangleAlert className="mx-auto mb-4 text-amber-400" size={28} />
+          )}
           <h1 className="font-mono text-sm uppercase tracking-widest text-zinc-300">
-            {payload.status === "CHAIN_REJECTED"
-              ? "Chain Verification Failed — No Trade"
-              : "No Action — No Trade"}
+            {title}
           </h1>
           <p className="mt-3 text-sm leading-relaxed text-zinc-400">
-            {payload.reason ??
-              "The executor refused to act on this signal."}
+            {payload.reason ?? "The executor refused to act on this signal."}
           </p>
           <div className="mt-5 flex items-center justify-center gap-2 font-mono text-[10px] uppercase tracking-[0.2em] text-amber-300/80">
             <ShieldCheck size={13} />
-            Chain verified: {String(trust?.verified ?? false)}
+            {vetoed
+              ? `Vetoed by ${trust?.approval?.by ?? "fund manager"}`
+              : `Chain integrity: ${String(trust?.verified ?? false)}`}
           </div>
         </Panel>
       </main>
@@ -363,7 +429,7 @@ export default async function AxiomTerminal() {
                   verified ? "text-emerald-300" : "text-amber-300"
                 }`}
               >
-                {verified ? "Full Chain Verified" : "Unverified"}
+                {verified ? "Chain Integrity Verified" : "Unverified"}
                 {verified && (
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
                 )}
@@ -371,6 +437,13 @@ export default async function AxiomTerminal() {
               <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-500">
                 Oracle → Analyst → Portfolio · SHA-256
               </div>
+              {trust.approval?.status === "APPROVED" && (
+                <div className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-sky-400/30 bg-sky-400/[0.08] px-2 py-1 font-mono text-[10px] font-medium uppercase tracking-wider text-sky-200">
+                  <UserCheck size={12} />
+                  Human approved
+                  {trust.approval.by ? ` · ${trust.approval.by}` : ""}
+                </div>
+              )}
             </div>
           </div>
           {/* The three signed hops of the chain, re-verified by the executor. */}

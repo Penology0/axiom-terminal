@@ -4,9 +4,11 @@ Phase 3 logic + Phase 4 Band integration.
 
 The agent is a Band `SimpleAdapter`, triggered only when the Analyst's
 APPROVED Risk Payload @mentions it. It rebalances the simulated portfolio
-(max 20 percentage points per transaction) and posts the final Execution
-Log to the room, mentioning the human fund manager. The log references the
-entire chain of trust (Oracle payload_id -> Analyst risk payload -> trade).
+(bounded by a volatility-aware dynamic cap, a diversification floor, and a
+cumulative per-session exposure cap) and posts the final Execution Log to the
+room, mentioning the human fund manager. Material trades are held for a
+pre-trade human sign-off before the book moves. The log references the entire
+chain of trust (Oracle payload_id -> Analyst risk payload -> trade).
 
 Portfolio state lives on the adapter instance across messages — this is
 the agent's coordinated state for the Band session.
@@ -16,6 +18,15 @@ import json
 import os
 from datetime import datetime, timezone
 from typing import Any
+
+# Load .env so this module works when run directly (e.g. `python portfolio_agent.py`),
+# not just when launched via main.py. Idempotent; does not override set vars.
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
 
 from band.core.simple_adapter import SimpleAdapter
 from band.core.types import PlatformMessage
@@ -39,6 +50,17 @@ LOW_VOLATILITY = 3
 DEFAULT_VOLATILITY = 5  # used when the score is missing from the chain
 
 MIN_SECTOR_PCT = 5   # diversification floor: a sold sector may not drop below this
+
+# Pre-trade human approval gate: a reallocation at or above this size is held
+# as PENDING_APPROVAL and only executes after the fund manager signs off. This
+# makes the human a *gate*, not a bystander notified after the fact.
+APPROVAL_THRESHOLD_PCT = int(os.getenv("APPROVAL_THRESHOLD_PCT", "10"))
+
+# Cumulative per-session exposure cap: the total reallocation (in percentage
+# points) the agent may apply across the whole session. Bounds the "ratcheting"
+# attack where many individually-capped trades compound to an unbounded shift.
+SESSION_EXPOSURE_CAP_PCT = int(os.getenv("SESSION_EXPOSURE_CAP_PCT", "40"))
+
 FUND_MANAGER_HANDLE = os.getenv("FUND_MANAGER_HANDLE", "fund_manager")
 
 
@@ -81,23 +103,27 @@ DEFAULT_PORTFOLIO = {
 }
 
 
-def _load_portfolio_from_ledger() -> dict:
-    """Restore the book from the last executed trade in the audit ledger.
+def _restore_state_from_ledger() -> tuple[dict, int]:
+    """Restore (book, session_exposure_pct) from the last committed trade.
 
-    Without this, the agent silently resets to DEFAULT_PORTFOLIO on every
-    process restart while the dashboard still shows the post-trade book — a
-    durability gap. We replay the most recent ledger entry that carries a
-    `portfolio_after`. Any failure falls back to the default starting book.
+    Without this, the agent silently resets to DEFAULT_PORTFOLIO and zero
+    cumulative exposure on every process restart while the dashboard still
+    shows the post-trade book — a durability gap. We replay the most recent
+    ledger entry that carries a `portfolio_after` (only committed trades do)
+    and recover the running session exposure persisted alongside it. Any
+    failure falls back to the default starting book and zero exposure.
     """
     try:
         for record in reversed(read_ledger()):
             payload = record.get("entry", {}).get("payload", {})
             book = payload.get("portfolio_after")
             if isinstance(book, dict) and book:
-                return dict(book)
-    except (OSError, ValueError, KeyError) as exc:
-        print(f"[{AGENT_NAME}] WARNING: could not restore portfolio from ledger: {exc}")
-    return dict(DEFAULT_PORTFOLIO)
+                tx = payload.get("transaction") or {}
+                exposure = int(tx.get("session_exposure_pct", 0) or 0)
+                return dict(book), exposure
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"[{AGENT_NAME}] WARNING: could not restore state from ledger: {exc}")
+    return dict(DEFAULT_PORTFOLIO), 0
 
 
 def _trade_route(risk_payload: dict, portfolio: dict) -> tuple[str, str]:
@@ -216,17 +242,32 @@ def _refusal_log(
 
 
 def execute_rebalance(
-    risk_payload: dict, portfolio: dict | None = None, *, verified: bool = False
+    risk_payload: dict,
+    portfolio: dict | None = None,
+    *,
+    verified: bool = False,
+    session_remaining: int | None = None,
+    session_exposure_pct: int = 0,
+    approval: dict | None = None,
 ) -> dict:
-    """Apply a capped rebalance and return the SIGNED Execution Log.
+    """Apply a bounded rebalance and return the SIGNED Execution Log.
 
-    The log references the full chain of trust so an auditor can walk from
-    the executed trade back to the Oracle's original evidence, and the log is
+    The trade size flows through an explicit sizing ladder so each guardrail
+    composes cleanly: ``requested -> dynamic cap -> diversification floor ->
+    session exposure budget``. `session_remaining` is how many percentage
+    points may still be reallocated this session (None = unlimited, for the
+    `__main__`/offline path); `session_exposure_pct` is the running total the
+    cumulative cap is measured against. `approval`, when present, records the
+    human sign-off in the chain of trust.
+
+    The log references the full chain of trust so an auditor can walk from the
+    executed trade back to the Oracle's original evidence, and the log is
     itself signed (its `payload_id` is the Portfolio's signature — the third
     and final hop of the chain). `verified` records whether the caller
     independently confirmed the upstream chain via `verify_chain`.
     """
     portfolio = dict(portfolio or DEFAULT_PORTFOLIO)
+    budget = 10**9 if session_remaining is None else max(0, session_remaining)
 
     if risk_payload.get("status") != "APPROVED":
         return sign_payload({
@@ -248,27 +289,40 @@ def execute_rebalance(
     requested = max(0, int(risk_payload.get("requested_pct", 0)))
     raw_volatility = risk_payload.get("market_volatility_score")
     volatility = int(raw_volatility) if raw_volatility is not None else DEFAULT_VOLATILITY
-
-    # 1) Volatility-aware dynamic cap.
     cap = _dynamic_cap(volatility)
-    after_cap = min(requested, cap)
-    volatility_capped = after_cap < requested  # the dynamic cap throttled the size
 
-    # 2) Diversification floor: never sell the source sector below MIN_SECTOR_PCT.
-    if from_sector != to_sector:
-        sellable = max(0, portfolio[from_sector] - MIN_SECTOR_PCT)
-        applied = min(after_cap, sellable)
-        # The floor bound the trade if it cut the sale below what the source
-        # holdings alone (after the cap) would otherwise have allowed.
-        floor_protected = applied < min(after_cap, portfolio[from_sector])
+    if from_sector == to_sector:
+        # Neutral / same-sector: no rotation, so no guardrail can bind.
+        applied = 0
+        volatility_capped = floor_protected = exposure_capped = False
     else:
-        applied = 0  # Neutral / same-sector: no trade
-        floor_protected = False
+        # Sizing ladder — each step can only shrink the trade further:
+        after_cap = min(requested, cap)                              # 1) volatility cap
+        sellable = max(0, portfolio[from_sector] - MIN_SECTOR_PCT)   # 2) keep >= floor
+        after_floor = min(after_cap, sellable)
+        after_session = min(after_floor, budget)                     # 3) session budget
+        applied = after_session
+        volatility_capped = after_cap < requested
+        floor_protected = after_floor < after_cap
+        exposure_capped = after_session < after_floor
 
     before = dict(portfolio)
     if applied > 0:
         portfolio[from_sector] -= applied
         portfolio[to_sector] += applied
+
+    chain_of_trust = {
+        "oracle_payload_id": risk_payload.get("parent_payload_id"),
+        "analyst_payload_id": risk_payload.get("payload_id"),
+        "analyst_agent": risk_payload.get("agent"),
+        "analyst_timestamp": risk_payload.get("timestamp"),
+        "analyst_justification": risk_payload.get("justification"),
+        # End-to-end chain independently re-verified by this executor.
+        # The Portfolio's own signature is this log's top-level payload_id.
+        "verified": verified,
+    }
+    if approval is not None:
+        chain_of_trust["approval"] = approval
 
     return sign_payload({
         "agent": AGENT_NAME,
@@ -285,19 +339,13 @@ def execute_rebalance(
             "capped": requested > applied,
             "volatility_capped": volatility_capped,
             "floor_protected": floor_protected,
+            "exposure_capped": exposure_capped,
+            "session_exposure_pct": session_exposure_pct + applied,
+            "session_cap_pct": SESSION_EXPOSURE_CAP_PCT,
         },
         "portfolio_before": before,
         "portfolio_after": portfolio,
-        "chain_of_trust": {
-            "oracle_payload_id": risk_payload.get("parent_payload_id"),
-            "analyst_payload_id": risk_payload.get("payload_id"),
-            "analyst_agent": risk_payload.get("agent"),
-            "analyst_timestamp": risk_payload.get("timestamp"),
-            "analyst_justification": risk_payload.get("justification"),
-            # End-to-end chain independently re-verified by this executor.
-            # The Portfolio's own signature is this log's top-level payload_id.
-            "verified": verified,
-        },
+        "chain_of_trust": chain_of_trust,
     })
 
 
@@ -329,9 +377,131 @@ class PortfolioAdapter(SimpleAdapter):
         super().__init__()
         self.fund_manager_handle = fund_manager_handle or FUND_MANAGER_HANDLE
         self.agent_name = AGENT_NAME
-        # Session state: the book persists across messages in the room and,
-        # via the append-only ledger, across process restarts.
-        self.portfolio = _load_portfolio_from_ledger()
+        # Session state: the book and cumulative exposure persist across messages
+        # in the room and, via the append-only ledger, across process restarts.
+        self.portfolio, self.session_exposure_pct = _restore_state_from_ledger()
+        # Trades awaiting the fund manager's pre-trade sign-off, keyed by trade_id
+        # (the proposed log's signature) -> the verified risk_payload to execute.
+        self.pending_trades: dict[str, dict] = {}
+
+    def _session_remaining(self) -> int:
+        """Percentage points still spendable under the cumulative session cap."""
+        return max(0, SESSION_EXPOSURE_CAP_PCT - self.session_exposure_pct)
+
+    def _gate(self, proposed: dict, risk_payload: dict) -> dict:
+        """Hold a material trade for human sign-off; pass small ones straight through.
+
+        `proposed` is a non-committing preview from execute_rebalance. If it
+        would execute a reallocation >= APPROVAL_THRESHOLD_PCT, we DO NOT touch
+        the book: we stash the verified risk_payload and emit PENDING_APPROVAL
+        for the fund manager. Otherwise the preview is the final log and commits
+        normally.
+        """
+        tx = proposed.get("transaction") or {}
+        if proposed.get("status") == "EXECUTED" and tx.get("applied_pct", 0) >= APPROVAL_THRESHOLD_PCT:
+            trade_id = proposed["payload_id"]
+            self.pending_trades[trade_id] = risk_payload
+            return sign_payload({
+                "agent": AGENT_NAME,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "status": "PENDING_APPROVAL",
+                "trade_id": trade_id,
+                "reason": (
+                    f"Proposed reallocation {tx.get('applied_pct')}% "
+                    f">= {APPROVAL_THRESHOLD_PCT}% materiality threshold; "
+                    "awaiting fund_manager sign-off before execution."
+                ),
+                "preview": tx,
+                "chain_of_trust": {
+                    "oracle_payload_id": risk_payload.get("parent_payload_id"),
+                    "analyst_payload_id": risk_payload.get("payload_id"),
+                    "analyst_justification": risk_payload.get("justification"),
+                    "verified": True,
+                    "approval": {"status": "PENDING", "trade_id": trade_id},
+                },
+                "portfolio": self.portfolio,
+            })
+        return proposed
+
+    def _handle_approval(self, envelope: dict) -> dict:
+        """Resolve a fund_manager APPROVE/REJECT for a pending trade."""
+        payload = envelope.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        trade_id = payload.get("trade_id") or envelope.get("trade_id")
+        decision = str(payload.get("status", "")).upper()
+        risk_payload = self.pending_trades.pop(trade_id, None) if trade_id else None
+
+        if risk_payload is None:
+            return _refusal_log(
+                "NO_ACTION",
+                f"No pending trade for id {trade_id!r} (already resolved or unknown).",
+                {}, self.portfolio, verified=False,
+            )
+
+        approval = {
+            "by": self.fund_manager_handle,
+            "trade_id": trade_id,
+            "decided_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        if decision in ("REJECT", "REJECTED", "DENY", "VETO"):
+            return sign_payload({
+                "agent": AGENT_NAME,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "status": "REJECTED_BY_HUMAN",
+                "reason": f"Fund manager vetoed trade {trade_id}; no action taken.",
+                "chain_of_trust": {
+                    "oracle_payload_id": risk_payload.get("parent_payload_id"),
+                    "analyst_payload_id": risk_payload.get("payload_id"),
+                    "verified": True,
+                    "approval": {**approval, "status": "REJECTED"},
+                },
+                "portfolio": self.portfolio,
+            })
+
+        # APPROVE (default for any non-reject decision): execute against the
+        # current book, recording the human sign-off in the chain of trust.
+        try:
+            return execute_rebalance(
+                risk_payload, self.portfolio, verified=True,
+                session_remaining=self._session_remaining(),
+                session_exposure_pct=self.session_exposure_pct,
+                approval={**approval, "status": "APPROVED"},
+            )
+        except (KeyError, ValueError, TypeError) as exc:
+            return _refusal_log(
+                "NO_ACTION",
+                f"Executor aborted on approved payload: {type(exc).__name__}: {exc}",
+                risk_payload, self.portfolio, verified=True,
+            )
+
+    async def _finalize(self, execution_log: dict, tools: Any, msg: PlatformMessage) -> None:
+        """Commit any new book, broadcast the log, and persist snapshot + ledger."""
+        # Only a committed trade carries a new book; refusals/PENDING leave it as-is.
+        if isinstance(execution_log.get("portfolio_after"), dict):
+            self.portfolio = dict(execution_log["portfolio_after"])
+            tx = execution_log.get("transaction") or {}
+            if "session_exposure_pct" in tx:
+                self.session_exposure_pct = int(tx["session_exposure_pct"])
+
+        log_envelope = {
+            "kind": "execution_log",
+            "from": AGENT_NAME,
+            "in_reply_to": msg.id,
+            "payload": execution_log,
+        }
+        await tools.send_message(
+            content=json.dumps(log_envelope, indent=2),
+            mentions=[self.fund_manager_handle],
+        )
+
+        # Persist the latest snapshot for the frontend, AND append a tamper-evident,
+        # hash-chained record to the audit ledger (history is never overwritten).
+        _save_axiom_state(log_envelope)
+        try:
+            append_ledger(log_envelope)
+        except OSError as exc:
+            print(f"[{AGENT_NAME}] WARNING: could not append to audit ledger: {exc}")
 
     async def on_message(
         self,
@@ -348,6 +518,18 @@ class PortfolioAdapter(SimpleAdapter):
             return
 
         envelope = _parse_envelope(msg.content)
+
+        # Human-in-the-loop: a fund_manager reply approving/vetoing a pending
+        # trade re-enters here (it @mentions us). Authenticity is the sender
+        # handle — the platform's identity boundary, adequate for this demo.
+        if (
+            envelope
+            and envelope.get("kind") == "approval_response"
+            and msg.sender_name == self.fund_manager_handle
+        ):
+            await self._finalize(self._handle_approval(envelope), tools, msg)
+            return
+
         if not envelope or envelope.get("kind") != "risk_payload":
             await tools.send_message(
                 content=(
@@ -391,9 +573,14 @@ class PortfolioAdapter(SimpleAdapter):
                     )
                 else:
                     try:
-                        execution_log = execute_rebalance(
-                            risk_payload, self.portfolio, verified=True
+                        # Non-committing preview, then the human-approval gate:
+                        # material trades are held; small ones pass straight through.
+                        proposed = execute_rebalance(
+                            risk_payload, self.portfolio, verified=True,
+                            session_remaining=self._session_remaining(),
+                            session_exposure_pct=self.session_exposure_pct,
                         )
+                        execution_log = self._gate(proposed, risk_payload)
                     except (KeyError, ValueError, TypeError) as exc:
                         execution_log = _refusal_log(
                             "NO_ACTION",
@@ -402,28 +589,7 @@ class PortfolioAdapter(SimpleAdapter):
                             risk_payload, self.portfolio, verified=True,
                         )
 
-        # Only a successful rebalance produces a new book; refusals leave it as-is.
-        if isinstance(execution_log.get("portfolio_after"), dict):
-            self.portfolio = dict(execution_log["portfolio_after"])
-
-        log_envelope = {
-            "kind": "execution_log",
-            "from": AGENT_NAME,
-            "in_reply_to": msg.id,
-            "payload": execution_log,
-        }
-        await tools.send_message(
-            content=json.dumps(log_envelope, indent=2),
-            mentions=[self.fund_manager_handle],
-        )
-
-        # Persist the latest snapshot for the frontend, AND append an immutable,
-        # hash-chained record to the audit ledger (history is never overwritten).
-        _save_axiom_state(log_envelope)
-        try:
-            append_ledger(log_envelope)
-        except OSError as exc:
-            print(f"[{AGENT_NAME}] WARNING: could not append to audit ledger: {exc}")
+        await self._finalize(execution_log, tools, msg)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Verifiable Macro-Fund — Phase 4: Band-integrated workflow.
+"""Accountable Macro-Fund — Phase 4: Band-integrated workflow.
 
 Agents no longer call each other; every handoff is a Band room message
 routed by @mention:
@@ -16,6 +16,8 @@ Modes:
 
 Demo knobs:
     MOCK_TRUST_SCORE=55 python main.py   -> Analyst trust gate HALTS the chain.
+    MOCK_VOLATILITY_SCORE=9 python main.py -> panic tier; trade throttled hard.
+    MOCK_APPROVAL=REJECT python main.py  -> fund manager vetoes the held trade.
 
 Live mode requires per-agent Band credentials in .env (see .env.example).
 """
@@ -59,22 +61,45 @@ async def run_local() -> None:
     from band_local import LocalBandRoom
 
     room = LocalBandRoom("macro-fund-war-room")
+    # Hold the Portfolio adapter so we can drive the human approval loop below.
+    portfolio_adapter = _build_adapter("portfolio")
     room.add_agent(ORACLE_HANDLE, _build_adapter("oracle"))
     room.add_agent(ANALYST_HANDLE, _build_adapter("analyst"))
-    room.add_agent(PORTFOLIO_HANDLE, _build_adapter("portfolio"))
+    room.add_agent(PORTFOLIO_HANDLE, portfolio_adapter)
 
     # The human fund manager opens the workflow by mentioning the Oracle —
     # exactly what they would type in the Band room UI in live mode.
     await room.post(
         sender_name=FUND_MANAGER_HANDLE,
         content=(
-            "Scan for breaking macroeconomic events and start the verifiable "
+            "Scan for breaking macroeconomic events and start the governed "
             "rebalancing workflow."
         ),
         mentions=[ORACLE_HANDLE],
         sender_type="user",
     )
     await room.run_until_idle()
+
+    # Human-in-the-loop: a material trade is held as PENDING_APPROVAL until the
+    # fund manager signs off. In the live Band room the human types this reply
+    # in the UI; locally we simulate their decision (MOCK_APPROVAL=APPROVE|REJECT)
+    # and drain the room again so the Portfolio can act on it.
+    decision = os.getenv("MOCK_APPROVAL", "APPROVE").upper()
+    pending = list(portfolio_adapter.pending_trades)
+    if pending:
+        print(f"\n--- {len(pending)} trade(s) awaiting fund_manager sign-off "
+              f"(MOCK_APPROVAL={decision}) ---")
+        for trade_id in pending:
+            await room.post(
+                sender_name=FUND_MANAGER_HANDLE,
+                content=json.dumps({
+                    "kind": "approval_response",
+                    "payload": {"status": decision, "trade_id": trade_id},
+                }),
+                mentions=[PORTFOLIO_HANDLE],
+                sender_type="user",
+            )
+        await room.run_until_idle()
 
     final = room.transcript[-1]
     try:
@@ -120,7 +145,7 @@ async def run_live(role: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Verifiable Macro-Fund on Band")
+    parser = argparse.ArgumentParser(description="Accountable Macro-Fund on Band")
     parser.add_argument(
         "--live",
         choices=["oracle", "analyst", "portfolio"],

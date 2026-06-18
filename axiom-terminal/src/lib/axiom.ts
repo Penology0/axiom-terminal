@@ -23,6 +23,10 @@ export interface AxiomTransaction {
   floor_pct: number;
   volatility_capped: boolean;
   floor_protected: boolean;
+  // Phase 4 cumulative per-session exposure cap.
+  exposure_capped?: boolean;
+  session_exposure_pct?: number;
+  session_cap_pct?: number;
 }
 
 export interface ChainOfTrust {
@@ -36,6 +40,13 @@ export interface ChainOfTrust {
   verified?: boolean;
   /** Present on CHAIN_REJECTED / NO_ACTION envelopes. */
   analyst_status?: string;
+  /** Pre-trade human sign-off (Phase 4 approval gate). */
+  approval?: {
+    status: "PENDING" | "APPROVED" | "REJECTED";
+    by?: string;
+    trade_id?: string;
+    decided_at?: string;
+  };
 }
 
 export interface AxiomPayload {
@@ -51,6 +62,10 @@ export interface AxiomPayload {
   /** Present on rejection envelopes (no trade executed). */
   portfolio?: PortfolioAllocation;
   reason?: string;
+  /** Present on PENDING_APPROVAL: the trade that WILL execute if signed off. */
+  preview?: AxiomTransaction;
+  /** Pending trade identifier (PENDING_APPROVAL envelopes). */
+  trade_id?: string;
   chain_of_trust: ChainOfTrust;
 }
 

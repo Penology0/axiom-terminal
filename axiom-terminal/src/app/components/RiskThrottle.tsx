@@ -1,4 +1,4 @@
-import { ArrowRight, Gauge, ShieldCheck, Zap } from "lucide-react";
+import { ArrowRight, Gauge, Layers, ShieldCheck, Zap } from "lucide-react";
 import {
   TIER_THEME,
   volatilityTier,
@@ -134,7 +134,41 @@ export default function RiskThrottle({ tx }: { tx: AxiomTransaction }) {
           off="Floor clear"
           activeClass="border-sky-400/30 bg-sky-400/[0.08] text-sky-200"
         />
+        <FlagChip
+          active={tx.exposure_capped ?? false}
+          icon={<Layers size={13} />}
+          on="Exposure-capped"
+          off="Exposure clear"
+          activeClass="border-amber-400/30 bg-amber-400/[0.08] text-amber-200"
+        />
       </div>
+
+      {/* ── Cumulative session exposure ──────────────────────────── */}
+      {tx.session_cap_pct != null && (
+        <div className="mt-4">
+          <div className="mb-1 flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+            <span>Session exposure</span>
+            <span className="tabular-nums text-zinc-400">
+              {tx.session_exposure_pct ?? 0}% / {tx.session_cap_pct}% cap
+            </span>
+          </div>
+          <div className="relative h-1.5 overflow-hidden rounded-full bg-white/[0.04] ring-1 ring-inset ring-white/[0.05]">
+            <div
+              className={`absolute inset-y-0 left-0 rounded-full ${
+                tx.exposure_capped
+                  ? "bg-gradient-to-r from-amber-400 to-orange-500"
+                  : "bg-gradient-to-r from-zinc-500 to-zinc-400"
+              }`}
+              style={{
+                width: `${Math.min(
+                  100,
+                  ((tx.session_exposure_pct ?? 0) / tx.session_cap_pct) * 100,
+                )}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       <p className="mt-4 font-mono text-[10px] leading-relaxed text-zinc-600">
         AI proposed {tx.requested_pct}% · engine executed {tx.applied_pct}%

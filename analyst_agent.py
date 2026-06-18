@@ -4,7 +4,7 @@ Phase 2 (LIVE) + Phase 4 Band integration.
 
 The agent is a Band `SimpleAdapter`. It is triggered when the Oracle's
 message @mentions it; it parses the Trust Payload out of the message
-content and enforces the verifiable-trust gate BEFORE any analysis:
+content and enforces the signature + trust-score gate BEFORE any analysis:
 
     1. The payload's SHA-256 `payload_id` must verify (tamper check across
        the Band transfer — the hash is recomputed from the received JSON).
@@ -24,8 +24,18 @@ carrying `parent_payload_id` so the chain of trust stays traceable.
 
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from typing import Any
+
+# Load .env so this module works when run directly (e.g. `python analyst_agent.py`),
+# not just when launched via main.py. Idempotent; does not override set vars.
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
 
 from band.core.simple_adapter import SimpleAdapter
 from band.core.types import PlatformMessage
@@ -45,7 +55,7 @@ SECTORS = ["Tech", "Energy", "Healthcare", "Bonds", "Cash", "Broad Market"]
 
 ANALYST_SYSTEM = """\
 You are the Geopolitical & Historical Macro-Economist of a regulated macro
-hedge fund. You receive ONE cryptographically verified macroeconomic event —
+hedge fund. You receive ONE cryptographically signed macroeconomic event —
 including the Oracle's synthesis of conflicting source viewpoints
 (conflict_analysis) and its synthetic market_volatility_score (1-10) — and you
 must translate it into a defensible, auditable trade thesis.
@@ -222,6 +232,13 @@ def _mock_risk_analysis(trust_payload: dict) -> dict:
 def _risk_analysis(trust_payload: dict) -> dict:
     if os.getenv("ANTHROPIC_API_KEY"):
         return _live_risk_analysis(trust_payload)
+    # No key in the environment: fall back to the offline heuristic, but say so
+    # loudly — a "live" run that's silently mocking is a debugging trap.
+    print(
+        f"[{AGENT_NAME}] WARNING: ANTHROPIC_API_KEY not set — using the mock "
+        "risk heuristic instead of the live LLM. Add it to .env for live analysis.",
+        file=sys.stderr,
+    )
     return _mock_risk_analysis(trust_payload)
 
 

@@ -1,4 +1,4 @@
-"""Shared verifiable-trust primitives for the Axiom multi-agent chain.
+"""Shared cryptographic signing & audit primitives for the Axiom multi-agent chain.
 
 This module centralizes the cryptographic plumbing that makes the
 Oracle -> Analyst -> Portfolio pipeline auditable end-to-end:
@@ -13,7 +13,7 @@ Oracle -> Analyst -> Portfolio pipeline auditable end-to-end:
     * `append_ledger` / `read_ledger` / `verify_ledger` — an append-only,
       hash-chained audit ledger (`axiom_ledger.jsonl`). Each line carries the
       hash of the previous entry, so any retroactive edit to history breaks the
-      chain and is detectable. This is the immutable record a "regulated"
+      chain and is detectable. This is the tamper-evident record a "regulated"
       workflow needs; `axiom_state.json` remains the latest-snapshot view.
 
 Hash inputs use canonical JSON (`sort_keys=True`, compact separators) so the

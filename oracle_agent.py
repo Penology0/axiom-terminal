@@ -29,6 +29,15 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 
+# Load .env so this module works when run directly (e.g. `python oracle_agent.py`),
+# not just when launched via main.py. Idempotent; does not override set vars.
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
 from band.core.simple_adapter import SimpleAdapter
 from band.core.types import PlatformMessage
 
@@ -47,7 +56,7 @@ TAVILY_QUERY = (
 
 ORACLE_SYSTEM = """\
 You are the Oracle agent of a regulated macro hedge fund. You receive raw news
-search results and must produce a verifiable Trust Payload for one event.
+search results and must produce a signed Trust Payload for one event.
 
 You operate at Phase 2 standard: you do not merely corroborate a fact, you
 adjudicate DISAGREEMENT between sources and quantify the resulting market
@@ -121,7 +130,7 @@ TRUST_SCHEMA = {
 
 
 # --------------------------------------------------------------------------
-# Verifiable-trust primitives (now shared via trust.py for the whole chain)
+# Cryptographic signing primitives (now shared via trust.py for the whole chain)
 # --------------------------------------------------------------------------
 # The canonical signing logic lives in trust.py so the Analyst and Portfolio
 # sign/verify with the exact same digest. `verify_payload` is re-exported here
@@ -136,12 +145,23 @@ _sign_payload = sign_payload
 # Data generators: live (Tavily + Claude) and mock
 # --------------------------------------------------------------------------
 
+def _require_key(name: str) -> str:
+    """Return env var `name`, or raise an actionable error if it's missing."""
+    value = os.getenv(name)
+    if not value:
+        raise RuntimeError(
+            f"{name} is not set. Add it to .env (with python-dotenv installed), "
+            f"export it in your shell, or set USE_MOCK_ORACLE=true for offline mode."
+        )
+    return value
+
+
 def _live_trust_payload() -> dict:
     """Tavily news search -> Claude reliability evaluation -> signed payload."""
     from tavily import TavilyClient
     import anthropic
 
-    tavily = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
+    tavily = TavilyClient(api_key=_require_key("TAVILY_API_KEY"))
     search = tavily.search(
         query=TAVILY_QUERY,
         topic="news",
@@ -168,6 +188,7 @@ def _live_trust_payload() -> dict:
         for r in results
     ]
 
+    _require_key("ANTHROPIC_API_KEY")
     client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from the environment
     response = client.messages.create(
         model=ORACLE_MODEL,
