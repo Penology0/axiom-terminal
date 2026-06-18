@@ -64,21 +64,24 @@ SESSION_EXPOSURE_CAP_PCT = int(os.getenv("SESSION_EXPOSURE_CAP_PCT", "40"))
 FUND_MANAGER_HANDLE = os.getenv("FUND_MANAGER_HANDLE", "fund_manager")
 
 # Humans authorized to sign off on trades with a plain-text "approve"/"reject".
-# The live Band fund manager logs in as `borahhs2007`, so recognize that handle
-# explicitly alongside the configured FUND_MANAGER_HANDLE. Add more via a
-# comma-separated AUTHORIZED_APPROVERS env var. Compared after normalization
-# (see `_norm_handle`), so a leading "@" or different casing still matches.
-DEFAULT_APPROVERS = ("fund_manager", "borahhs2007")
+# The live Band fund manager logs in as `borahhs2007`, but the web UI delivers
+# the *display name* "Bora Sezer" as the message sender — so recognize both,
+# alongside the configured FUND_MANAGER_HANDLE. Add more via a comma-separated
+# AUTHORIZED_APPROVERS env var. Compared after normalization (see `_norm_handle`),
+# so a leading "@", different casing, or surrounding whitespace still matches.
+DEFAULT_APPROVERS = ("fund_manager", "borahhs2007", "Bora Sezer")
 
 
 def _norm_handle(handle: str | None) -> str:
     """Canonicalize a username for comparison: trim, drop leading '@', lowercase.
 
-    The Band web UI delivers the sender as e.g. '@borahhs2007' (or with stray
-    casing/whitespace); a raw '==' against the stored handle then fails. This
-    normalization is what makes plain-text approvals recognize the real human.
+    The Band web UI delivers the sender as e.g. '@borahhs2007', or as the
+    display name 'Bora Sezer' (with stray casing/whitespace); a raw '==' against
+    the stored handle then fails. This normalization is what makes plain-text
+    approvals recognize the real human. Internal whitespace is collapsed to a
+    single space so a display name like "Bora   Sezer" still matches "bora sezer".
     """
-    return str(handle or "").strip().lstrip("@").strip().lower()
+    return " ".join(str(handle or "").strip().lstrip("@").split()).lower()
 
 
 def _dynamic_cap(volatility_score: int) -> int:
