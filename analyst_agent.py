@@ -30,7 +30,7 @@ from typing import Any
 from band.core.simple_adapter import SimpleAdapter
 from band.core.types import PlatformMessage
 
-from oracle_agent import verify_payload
+from trust import sign_payload, verify_payload
 
 AGENT_NAME = "analyst_agent"
 TRUST_THRESHOLD = 70
@@ -44,29 +44,76 @@ ANALYST_MODEL = "claude-opus-4-8"
 SECTORS = ["Tech", "Energy", "Healthcare", "Bonds", "Cash", "Broad Market"]
 
 ANALYST_SYSTEM = """\
-You are the risk analyst of a regulated macro hedge fund. You receive ONE
-cryptographically verified macroeconomic event and must assess its market
-impact.
+You are the Geopolitical & Historical Macro-Economist of a regulated macro
+hedge fund. You receive ONE cryptographically verified macroeconomic event —
+including the Oracle's synthesis of conflicting source viewpoints
+(conflict_analysis) and its synthetic market_volatility_score (1-10) — and you
+must translate it into a defensible, auditable trade thesis.
 
-Rules:
-- market_direction: the expected near-term direction for the impacted sector
-  ("Positive", "Negative", or "Neutral"). Use "Neutral" when the event has
-  no clear directional implication.
+You are NOT a standard momentum trader. You think like a historian of markets:
+every modern shock rhymes with a 20th-century precedent, and your edge is
+pattern-matching today's news against those precedents.
+
+HARD HISTORICAL CONSTRAINT (mandatory):
+Before committing to a call you MUST cross-reference the current event against
+20th-century historical precedent. Explicitly evaluate the potential market
+disruption through at least one of these lenses, choosing whichever fits best:
+  - Authoritarian regime actions (e.g. 1930s capital controls and
+    nationalizations, command-economy interventions, currency decrees).
+  - International conflict interventions (e.g. 1956 Suez crisis, 1973 OPEC oil
+    embargo, Cold-War proxy shocks, wartime rationing and price controls).
+  - Past geopolitical / financial crises (e.g. 1914 market closures, 1971
+    Nixon Shock and the end of Bretton Woods, 1979 oil shock, 1997 Asian
+    financial crisis).
+Name the specific precedent and explain how it informs today's positioning.
+
+Decision rules:
+- market_direction: near-term direction for the impacted sector ("Positive",
+  "Negative", or "Neutral"). Use "Neutral" only when there is genuinely no
+  directional edge.
 - impacted_sector: the single portfolio sector MOST sensitive to this event.
   Choose from the allowed list only. Use "Broad Market" only with "Neutral".
-- justification: 2-3 sentences of standard macroeconomic reasoning linking
-  the event to the sector call (rates -> duration/multiples, energy prices
-  -> energy earnings, etc.). Be precise; an auditor will read this.
-Base the analysis only on the event provided. Do not invent data."""
+- requested_pct: an INTEGER (0-100) — the percentage-point reallocation you
+  recommend for this trade. Size it to CONVICTION and to the Oracle's
+  market_volatility_score: a high volatility score (severe news, sharply
+  divided sources) warrants a larger defensive shift; a low score or a muddled
+  conflict_analysis warrants a smaller, more cautious size. Use 0 only for a
+  Neutral, no-trade call. Downstream risk controls may cap the executed size;
+  state the size you believe is warranted.
+- justification: a rich, multi-paragraph narrative an auditor and a regulator
+  will read. It MUST contain, in order:
+    1. CONFLICT REACTION — directly engage the Oracle's conflict_analysis:
+       say which camp (bullish vs. bearish / which forecast) you side with and
+       why, and how the divergence and volatility score shaped your conviction.
+    2. HISTORICAL PRECEDENT — a short paragraph, explicitly labelled, naming
+       the 20th-century precedent and drawing the analogy to today's strategy.
+    3. SIZING RATIONALE — the reasoning for your requested_pct: why this
+       magnitude given the volatility score, the conviction, and the precedent.
+Base the analysis only on the data provided. Do not invent facts or figures."""
 
 RISK_SCHEMA = {
     "type": "object",
     "properties": {
         "market_direction": {"type": "string", "enum": ["Positive", "Negative", "Neutral"]},
         "impacted_sector": {"type": "string", "enum": SECTORS},
-        "justification": {"type": "string"},
+        "requested_pct": {
+            "type": "integer",
+            "description": (
+                "Recommended reallocation in percentage points (0-100), sized to "
+                "conviction and the Oracle's market_volatility_score. 0 for a "
+                "Neutral no-trade call."
+            ),
+        },
+        "justification": {
+            "type": "string",
+            "description": (
+                "Multi-paragraph narrative: (1) reaction to the Oracle's "
+                "conflict_analysis, (2) a labelled 'Historical Precedent' "
+                "paragraph, (3) the sizing rationale for requested_pct."
+            ),
+        },
     },
-    "required": ["market_direction", "impacted_sector", "justification"],
+    "required": ["market_direction", "impacted_sector", "requested_pct", "justification"],
     "additionalProperties": False,
 }
 
@@ -109,11 +156,16 @@ def _live_risk_analysis(trust_payload: dict) -> dict:
                             "event": trust_payload["event"],
                             "trust_score": trust_payload.get("trust_score"),
                             "cross_references": trust_payload.get("cross_references"),
+                            "conflict_analysis": trust_payload.get("conflict_analysis"),
+                            "market_volatility_score": trust_payload.get("market_volatility_score"),
                             "raw_data": trust_payload.get("raw_data"),
                         },
                         indent=2,
                     )
-                    + "\n\nProduce the Risk Payload fields."
+                    + "\n\nProduce the Risk Payload fields. React to the "
+                    "conflict_analysis, anchor your thesis to a 20th-century "
+                    "historical precedent, and size requested_pct to the "
+                    "market_volatility_score."
                 ),
             }
         ],
@@ -127,20 +179,43 @@ def _live_risk_analysis(trust_payload: dict) -> dict:
 def _mock_risk_analysis(trust_payload: dict) -> dict:
     """Deterministic keyword heuristic, kept for offline demos (no LLM key)."""
     event = trust_payload["event"].lower()
+    volatility = int(trust_payload.get("market_volatility_score") or 5)
+    conflict = trust_payload.get("conflict_analysis") or "no conflict synthesis provided"
     if "rate hike" in event or "inflation" in event or "cpi" in event:
+        # Size the defensive shift to the Oracle's volatility telemetry.
+        requested = 10 + 2 * volatility  # 1->12 ... 10->30 percentage points
         return {
             "market_direction": "Negative",
             "impacted_sector": "Tech",
+            "requested_pct": requested,
             "justification": (
-                "Surprise monetary tightening compresses equity multiples; "
-                "long-duration growth assets (Tech) are most rate-sensitive. "
-                "Mock heuristic (no LLM key present)."
+                "CONFLICT REACTION: The Oracle reports — "
+                f"{conflict[:160]} — and a volatility score of {volatility}/10. "
+                "I side with the bearish camp: surprise monetary tightening "
+                "compresses equity multiples, and long-duration growth assets "
+                "(Tech) are the most rate-sensitive.\n\n"
+                "HISTORICAL PRECEDENT: This rhymes with the 1979-81 Volcker "
+                "shock, when aggressive tightening to break inflation crushed "
+                "rate-sensitive equities before stabilising prices; the lesson "
+                "is to cut duration risk early.\n\n"
+                f"SIZING RATIONALE: A {requested}-point rotation out of Tech is "
+                f"scaled to the {volatility}/10 volatility read — larger when "
+                "sources diverge sharply on a severe print. Mock heuristic "
+                "(no LLM key present)."
             ),
         }
     return {
         "market_direction": "Neutral",
         "impacted_sector": "Broad Market",
-        "justification": "No high-impact macro pattern matched (mock heuristic).",
+        "requested_pct": 0,
+        "justification": (
+            "CONFLICT REACTION: No high-impact macro pattern matched and the "
+            f"Oracle volatility score is {volatility}/10, so divergence is not "
+            "actionable.\n\nHISTORICAL PRECEDENT: Absent a decisive shock there "
+            "is no crisis analogue (cf. quiet inter-crisis periods); standing "
+            "pat is the historically rewarded posture.\n\nSIZING RATIONALE: "
+            "requested_pct is 0 — no trade. Mock heuristic."
+        ),
     }
 
 
@@ -173,13 +248,25 @@ def evaluate(trust_payload: dict) -> dict:
         )
 
     analysis = _risk_analysis(trust_payload)
-    return {
+    # Keep requested_pct a clean, bounded integer for the downstream executor.
+    analysis["requested_pct"] = max(0, min(100, int(analysis.get("requested_pct", 0))))
+    risk_payload = {
         "agent": AGENT_NAME,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "status": "APPROVED",
         "parent_payload_id": trust_payload["payload_id"],
+        # Embed the FULL signed Oracle payload so the Portfolio can verify the
+        # entire chain end-to-end (not just trust an APPROVED string). The
+        # nested payload keeps its own payload_id inside this signed content.
+        "parent_payload": trust_payload,
+        # Forward the Oracle's volatility telemetry down the chain so the
+        # Portfolio executor can size its dynamic cap from it.
+        "market_volatility_score": trust_payload.get("market_volatility_score"),
         **analysis,
     }
+    # Sign our own payload: the Analyst's payload_id now notarizes its analysis
+    # AND the embedded Oracle payload, extending the chain of trust by one hop.
+    return sign_payload(risk_payload)
 
 
 def _parse_envelope(content: str) -> dict | None:

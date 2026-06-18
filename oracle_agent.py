@@ -24,7 +24,6 @@ Trust Payload contract (SYSTEM_ARCHITECTURE.md §1):
 plus verifiability fields: payload_id (SHA-256), agent, timestamp, sources.
 """
 
-import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -39,6 +38,7 @@ AGENT_NAME = "oracle_agent"
 ANALYST_HANDLE = os.getenv("ANALYST_HANDLE", "analyst_agent")
 
 ORACLE_MODEL = "claude-opus-4-8"
+MIN_SOURCES = 3  # Phase 2: conflict resolution needs >= 3 distinct reputable sources
 
 TAVILY_QUERY = (
     "breaking macroeconomic news: central bank decisions, inflation, "
@@ -48,6 +48,12 @@ TAVILY_QUERY = (
 ORACLE_SYSTEM = """\
 You are the Oracle agent of a regulated macro hedge fund. You receive raw news
 search results and must produce a verifiable Trust Payload for one event.
+
+You operate at Phase 2 standard: you do not merely corroborate a fact, you
+adjudicate DISAGREEMENT between sources and quantify the resulting market
+volatility. Reason across AT LEAST 3 distinct, reputable sources before you
+commit to an assessment; if fewer than 3 usable sources are present, say so in
+your reasoning and score trust accordingly.
 
 Rules:
 - Select the single most significant breaking MACROECONOMIC event in the
@@ -60,6 +66,21 @@ Rules:
   fact scores 80+.
 - cross_references: integer — the number of provided sources that
   independently corroborate the chosen event.
+- conflict_analysis: explicitly identify and SYNTHESIZE the conflicting
+  viewpoints across the sources. Name the bullish vs. bearish reads, or the
+  divergent economic forecasts / policy interpretations, and attribute each
+  stance to the outlet(s) holding it. If the sources are in strong agreement,
+  state that there is consensus and that divergence is low. 2-4 sentences,
+  auditable — a regulator will read this.
+- market_volatility_score: integer 1-10. A SYNTHETIC market-stress read where
+  1 = calm/orderly and 10 = extreme panic or systemic crisis. Drive it off two
+  factors: (a) the SEVERITY of the event (a routine data print is low; an
+  emergency rate move, default, or shock is high) and (b) the DIVERGENCE among
+  the sources (broad agreement dampens the score; sharp bullish/bearish
+  conflict or contradictory forecasts pushes it up). Calm consensus on minor
+  news ≈ 1-3; material news with normal disagreement ≈ 4-6; severe news with
+  significant source conflict ≈ 7-8; crisis with chaotic/contradictory
+  reporting ≈ 9-10.
 - raw_data: a brief evidence summary citing the key facts/figures and which
   sources reported them.
 Base everything strictly on the provided sources."""
@@ -70,36 +91,45 @@ TRUST_SCHEMA = {
         "event": {"type": "string", "description": "One-sentence factual event description."},
         "trust_score": {"type": "integer", "description": "Evidence reliability, 0-100."},
         "cross_references": {"type": "integer", "description": "Independent corroborating sources."},
+        "conflict_analysis": {
+            "type": "string",
+            "description": (
+                "Synthesis of agreeing vs. conflicting viewpoints across sources "
+                "(bullish vs. bearish, divergent forecasts), each attributed to "
+                "its outlet; or an explicit statement of consensus."
+            ),
+        },
+        "market_volatility_score": {
+            "type": "integer",
+            "description": (
+                "Synthetic market-stress score 1-10 (1 = calm, 10 = extreme "
+                "panic/crisis), driven by event severity and source divergence."
+            ),
+        },
         "raw_data": {"type": "string", "description": "Evidence summary with key facts."},
     },
-    "required": ["event", "trust_score", "cross_references", "raw_data"],
+    "required": [
+        "event",
+        "trust_score",
+        "cross_references",
+        "conflict_analysis",
+        "market_volatility_score",
+        "raw_data",
+    ],
     "additionalProperties": False,
 }
 
 
 # --------------------------------------------------------------------------
-# Pure verifiable-trust primitives (unchanged)
+# Verifiable-trust primitives (now shared via trust.py for the whole chain)
 # --------------------------------------------------------------------------
+# The canonical signing logic lives in trust.py so the Analyst and Portfolio
+# sign/verify with the exact same digest. `verify_payload` is re-exported here
+# for backward compatibility (analyst_agent imports it from oracle_agent).
+from trust import sign_payload, verify_payload  # noqa: E402
 
-def _sign_payload(payload: dict) -> dict:
-    """Attach a SHA-256 `payload_id` over the canonical JSON of the payload.
-
-    Any downstream agent (or a human auditor) can recompute the hash from
-    the payload content and confirm it was not altered in transit — this
-    survives serialization through Band because the hash is derived from
-    the payload's content, not from any in-process object identity.
-    """
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    payload_id = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return {"payload_id": payload_id, **payload}
-
-
-def verify_payload(signed_payload: dict) -> bool:
-    """Recompute the hash of a signed payload and check it matches payload_id."""
-    payload = {k: v for k, v in signed_payload.items() if k != "payload_id"}
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    expected = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return signed_payload.get("payload_id") == expected
+# Back-compat alias for the module-private name used elsewhere in this file.
+_sign_payload = sign_payload
 
 
 # --------------------------------------------------------------------------
@@ -117,11 +147,16 @@ def _live_trust_payload() -> dict:
         topic="news",
         time_range="day",
         search_depth="advanced",
-        max_results=5,
+        max_results=6,
     )
     results = search.get("results", [])
-    if not results:
-        raise RuntimeError("Tavily returned no results for the macro news query.")
+    # Phase 2 requires conflict resolution across multiple reputable sources;
+    # fewer than 3 distinct sources cannot support that analysis.
+    if len(results) < MIN_SOURCES:
+        raise RuntimeError(
+            f"Tavily returned {len(results)} source(s) for the macro news query; "
+            f"need at least {MIN_SOURCES} for conflict-resolution analysis."
+        )
 
     sources_for_llm = [
         {
@@ -163,6 +198,8 @@ def _live_trust_payload() -> dict:
         "event": assessment["event"],
         "trust_score": int(assessment["trust_score"]),
         "cross_references": int(assessment["cross_references"]),
+        "conflict_analysis": assessment["conflict_analysis"],
+        "market_volatility_score": max(1, min(10, int(assessment["market_volatility_score"]))),
         "sources": [
             {"name": r.get("title"), "url": r.get("url")} for r in results
         ],
@@ -182,6 +219,14 @@ def _mock_trust_payload() -> dict:
         ),
         "trust_score": int(os.getenv("MOCK_TRUST_SCORE", "88")),
         "cross_references": 5,
+        "conflict_analysis": (
+            "MOCK: Reuters, WSJ and Bloomberg read the surprise hike as decisively "
+            "hawkish and bearish for risk assets; CNBC frames it as a near-term "
+            "growth shock; FT strikes a more bullish note, arguing decisive action "
+            "now lowers terminal-rate uncertainty. Material divergence on the "
+            "growth path despite consensus on the hike itself."
+        ),
+        "market_volatility_score": int(os.getenv("MOCK_VOLATILITY_SCORE", "7")),
         "sources": [
             {"name": "MOCK: Reuters", "url": "https://example.com/reuters/fed-hike"},
             {"name": "MOCK: Bloomberg", "url": "https://example.com/bloomberg/cpi-print"},

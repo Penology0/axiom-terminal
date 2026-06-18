@@ -14,24 +14,43 @@ export interface AxiomTransaction {
   to_sector: Sector;
   requested_pct: number;
   applied_pct: number;
-  cap_pct: number;
+  /** Legacy static cap (Phase 1). Optional — superseded by dynamic_cap_pct. */
+  cap_pct?: number;
   capped: boolean;
+  // Phase 2 "Dynamic Risk Engine" telemetry.
+  market_volatility_score: number;
+  dynamic_cap_pct: number;
+  floor_pct: number;
+  volatility_capped: boolean;
+  floor_protected: boolean;
 }
 
 export interface ChainOfTrust {
   oracle_payload_id: string;
-  analyst_agent: string;
-  analyst_timestamp: string;
-  analyst_justification: string;
+  /** Analyst's own signature (Phase 2 full-chain signing). */
+  analyst_payload_id?: string;
+  analyst_agent?: string;
+  analyst_timestamp?: string;
+  analyst_justification?: string;
+  /** Executor independently re-verified the full Oracle→Analyst chain. */
+  verified?: boolean;
+  /** Present on CHAIN_REJECTED / NO_ACTION envelopes. */
+  analyst_status?: string;
 }
 
 export interface AxiomPayload {
   agent: string;
   timestamp: string;
   status: string;
-  transaction: AxiomTransaction;
-  portfolio_before: PortfolioAllocation;
-  portfolio_after: PortfolioAllocation;
+  /** Portfolio's own signature over this execution log (third chain hop). */
+  payload_id?: string;
+  /** Absent on NO_ACTION / CHAIN_REJECTED envelopes. */
+  transaction?: AxiomTransaction;
+  portfolio_before?: PortfolioAllocation;
+  portfolio_after?: PortfolioAllocation;
+  /** Present on rejection envelopes (no trade executed). */
+  portfolio?: PortfolioAllocation;
+  reason?: string;
   chain_of_trust: ChainOfTrust;
 }
 
@@ -93,6 +112,50 @@ export const SECTOR_THEME: Record<
     text: "text-lime-300",
     ring: "ring-lime-400/30",
     dot: "bg-lime-400",
+  },
+};
+
+/**
+ * Volatility tiers mirror the backend's dynamic-cap thresholds
+ * (portfolio_agent.py: HIGH_VOLATILITY=8, LOW_VOLATILITY=3). The frontend uses
+ * the same bands so the UI "goes risk-off" exactly when the engine does.
+ */
+export type VolatilityTier = "calm" | "elevated" | "panic";
+
+export function volatilityTier(score: number): VolatilityTier {
+  if (score >= 8) return "panic";
+  if (score <= 3) return "calm";
+  return "elevated";
+}
+
+/** Literal Tailwind class sets per tier (no dynamic class names → JIT-safe). */
+export const TIER_THEME: Record<
+  VolatilityTier,
+  { label: string; text: string; bar: string; border: string; bg: string; glow: string }
+> = {
+  calm: {
+    label: "CALM",
+    text: "text-emerald-300",
+    bar: "from-emerald-400 to-teal-500",
+    border: "border-emerald-400/30",
+    bg: "bg-emerald-400/[0.06]",
+    glow: "shadow-[0_0_20px_-6px_rgba(52,211,153,0.7)]",
+  },
+  elevated: {
+    label: "ELEVATED",
+    text: "text-amber-300",
+    bar: "from-amber-300 to-orange-500",
+    border: "border-amber-400/30",
+    bg: "bg-amber-400/[0.06]",
+    glow: "shadow-[0_0_20px_-6px_rgba(251,191,36,0.7)]",
+  },
+  panic: {
+    label: "PANIC",
+    text: "text-rose-300",
+    bar: "from-rose-400 to-red-600",
+    border: "border-rose-400/30",
+    bg: "bg-rose-400/[0.06]",
+    glow: "shadow-[0_0_22px_-5px_rgba(244,63,94,0.8)]",
   },
 };
 

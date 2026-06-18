@@ -20,6 +20,7 @@ import {
   type Sector,
 } from "@/lib/axiom";
 import LiveRefresh from "./components/LiveRefresh";
+import RiskThrottle from "./components/RiskThrottle";
 
 // Always re-read axiom_state.json at request time — this is a live terminal.
 export const dynamic = "force-dynamic";
@@ -114,6 +115,34 @@ export default async function AxiomTerminal() {
   const { transaction: tx, portfolio_after, portfolio_before } = payload;
   const trust = payload.chain_of_trust;
 
+  // Non-trade envelopes (CHAIN_REJECTED / NO_ACTION) carry no transaction or
+  // before/after book — the executor refused to trade. Render the refusal
+  // rather than crashing on missing fields.
+  if (!tx || !portfolio_after || !portfolio_before) {
+    return (
+      <main className="flex flex-1 items-center justify-center px-6">
+        <Panel className="max-w-lg text-center">
+          <TriangleAlert className="mx-auto mb-4 text-amber-400" size={28} />
+          <h1 className="font-mono text-sm uppercase tracking-widest text-zinc-300">
+            {payload.status === "CHAIN_REJECTED"
+              ? "Chain Verification Failed — No Trade"
+              : "No Action — No Trade"}
+          </h1>
+          <p className="mt-3 text-sm leading-relaxed text-zinc-400">
+            {payload.reason ??
+              "The executor refused to act on this signal."}
+          </p>
+          <div className="mt-5 flex items-center justify-center gap-2 font-mono text-[10px] uppercase tracking-[0.2em] text-amber-300/80">
+            <ShieldCheck size={13} />
+            Chain verified: {String(trust?.verified ?? false)}
+          </div>
+        </Panel>
+      </main>
+    );
+  }
+
+  const verified = trust.verified ?? false;
+
   return (
     <main className="relative mx-auto w-full max-w-6xl flex-1 px-5 pb-20 sm:px-8">
       {/* ── Header ─────────────────────────────────────────────── */}
@@ -164,6 +193,11 @@ export default async function AxiomTerminal() {
             </div>
           </div>
         ))}
+      </div>
+
+      {/* ── Dynamic Risk Engine (Phase 2 money-shot) ───────────── */}
+      <div className="mt-6">
+        <RiskThrottle tx={tx} />
       </div>
 
       {/* ── Portfolio + Transaction ────────────────────────────── */}
@@ -261,8 +295,16 @@ export default async function AxiomTerminal() {
               <dd className="tabular-nums text-zinc-300">{tx.requested_pct}%</dd>
             </div>
             <div className="flex justify-between">
-              <dt className="text-zinc-500">Risk Cap</dt>
-              <dd className="tabular-nums text-zinc-300">{tx.cap_pct}%</dd>
+              <dt className="text-zinc-500">Dynamic Cap</dt>
+              <dd className="tabular-nums text-zinc-300">
+                {tx.dynamic_cap_pct}%
+              </dd>
+            </div>
+            <div className="flex justify-between">
+              <dt className="text-zinc-500">Volatility</dt>
+              <dd className="tabular-nums text-zinc-300">
+                {tx.market_volatility_score}/10
+              </dd>
             </div>
           </dl>
 
@@ -274,9 +316,14 @@ export default async function AxiomTerminal() {
               />
               <p className="text-[11px] leading-relaxed text-amber-200/90">
                 Order throttled by risk engine — requested{" "}
-                <span className="font-mono">{tx.requested_pct}%</span> exceeded
-                the <span className="font-mono">{tx.cap_pct}%</span> per-trade
-                cap.
+                <span className="font-mono">{tx.requested_pct}%</span> reduced to{" "}
+                <span className="font-mono">{tx.applied_pct}%</span>
+                {tx.volatility_capped
+                  ? ` (volatility ${tx.market_volatility_score}/10 → ${tx.dynamic_cap_pct}% cap)`
+                  : tx.floor_protected
+                    ? ` (${tx.floor_pct}% diversification floor)`
+                    : ""}
+                .
               </p>
             </div>
           )}
@@ -290,24 +337,62 @@ export default async function AxiomTerminal() {
 
         <SectionLabel icon={Fingerprint}>Chain of Trust</SectionLabel>
 
-        <div className="relative flex flex-col gap-4 rounded-lg border border-emerald-400/20 bg-emerald-400/[0.03] p-4 sm:flex-row sm:items-center">
+        <div
+          className={`relative flex flex-col gap-4 rounded-lg border p-4 sm:flex-row sm:items-center ${
+            verified
+              ? "border-emerald-400/20 bg-emerald-400/[0.03]"
+              : "border-amber-400/25 bg-amber-400/[0.04]"
+          }`}
+        >
           <div className="flex items-center gap-3">
-            <div className="grid h-12 w-12 shrink-0 place-items-center rounded-full border border-emerald-400/40 bg-emerald-400/10 shadow-[0_0_20px_-4px_rgba(52,211,153,0.6)]">
-              <ShieldCheck size={24} className="text-emerald-400" />
+            <div
+              className={`grid h-12 w-12 shrink-0 place-items-center rounded-full border ${
+                verified
+                  ? "border-emerald-400/40 bg-emerald-400/10 shadow-[0_0_20px_-4px_rgba(52,211,153,0.6)]"
+                  : "border-amber-400/40 bg-amber-400/10"
+              }`}
+            >
+              <ShieldCheck
+                size={24}
+                className={verified ? "text-emerald-400" : "text-amber-400"}
+              />
             </div>
             <div>
-              <div className="flex items-center gap-2 font-mono text-xs font-medium uppercase tracking-wider text-emerald-300">
-                Verified
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+              <div
+                className={`flex items-center gap-2 font-mono text-xs font-medium uppercase tracking-wider ${
+                  verified ? "text-emerald-300" : "text-amber-300"
+                }`}
+              >
+                {verified ? "Full Chain Verified" : "Unverified"}
+                {verified && (
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                )}
               </div>
               <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-500">
-                Oracle Payload · SHA-256
+                Oracle → Analyst → Portfolio · SHA-256
               </div>
             </div>
           </div>
-          <code className="min-w-0 flex-1 break-all rounded-md border border-white/[0.06] bg-black/40 px-3 py-2.5 font-mono text-[11px] leading-relaxed text-emerald-200/90 sm:text-xs">
-            {trust.oracle_payload_id}
-          </code>
+          {/* The three signed hops of the chain, re-verified by the executor. */}
+          <div className="grid min-w-0 flex-1 gap-1.5">
+            {[
+              { label: "Oracle", id: trust.oracle_payload_id },
+              { label: "Analyst", id: trust.analyst_payload_id },
+              { label: "Portfolio", id: payload.payload_id },
+            ].map((hop) => (
+              <div key={hop.label} className="flex items-center gap-2">
+                <span className="w-16 shrink-0 font-mono text-[9px] uppercase tracking-[0.2em] text-zinc-500">
+                  {hop.label}
+                </span>
+                <code
+                  className="min-w-0 flex-1 truncate rounded-md border border-white/[0.06] bg-black/40 px-2.5 py-1.5 font-mono text-[10px] text-emerald-200/80"
+                  title={hop.id}
+                >
+                  {hop.id ?? "—"}
+                </code>
+              </div>
+            ))}
+          </div>
         </div>
 
         <div className="mt-5 grid gap-4 sm:grid-cols-[1fr_auto]">
@@ -338,7 +423,9 @@ export default async function AxiomTerminal() {
                 Signed
               </div>
               <div className="mt-0.5 font-mono text-xs text-zinc-300">
-                {formatTimestamp(trust.analyst_timestamp)}
+                {trust.analyst_timestamp
+                  ? formatTimestamp(trust.analyst_timestamp)
+                  : "—"}
               </div>
             </div>
           </div>

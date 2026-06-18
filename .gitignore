@@ -8,3 +8,6 @@ __pycache__/
 
 # Atomic-write leftovers (portfolio agent state file)
 *.tmp
+
+# Append-only audit ledger — runtime state, regenerated each run
+axiom_ledger.jsonl
