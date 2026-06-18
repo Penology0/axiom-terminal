@@ -149,6 +149,72 @@ def verify_chain(risk_payload: dict) -> tuple[bool, str]:
     return True, "Full chain verified: Oracle and Analyst signatures intact and linked."
 
 
+# Fields the executor reads via hard key access when it actually trades.
+# verify_chain proves the payload's *integrity*; this list backs the
+# *usability* check below so a validly-signed-but-malformed APPROVED payload
+# can't reach execute_rebalance and crash it.
+REQUIRED_TRADE_KEYS = ("impacted_sector", "market_direction")
+
+
+def _is_int_like(value: Any) -> bool:
+    """True if ``int(value)`` would succeed (handles str/float/None safely)."""
+    try:
+        int(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _validate_risk_payload(risk_payload: dict) -> tuple[bool, str]:
+    """Confirm an APPROVED Risk Payload carries the fields the executor needs.
+
+    A payload can pass verify_chain (signature intact) yet still be unusable —
+    an LLM hiccup, schema drift, or a forgery hand-crafted over the signing
+    code. This is the usability gate that complements the integrity gate.
+    Non-APPROVED payloads need no trade fields; execute_rebalance halts on
+    them safely, so they validate trivially.
+    """
+    if not isinstance(risk_payload, dict):
+        return False, "Risk Payload is not a JSON object."
+    if risk_payload.get("status") != "APPROVED":
+        return True, "Non-APPROVED payload; no trade fields required."
+    for key in REQUIRED_TRADE_KEYS:
+        value = risk_payload.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return False, f"APPROVED payload missing or invalid '{key}'."
+    if not _is_int_like(risk_payload.get("requested_pct", 0)):
+        return False, "APPROVED payload has non-numeric 'requested_pct'."
+    vol = risk_payload.get("market_volatility_score")
+    if vol is not None and not _is_int_like(vol):
+        return False, "APPROVED payload has non-numeric 'market_volatility_score'."
+    return True, "Risk Payload structurally valid."
+
+
+def _refusal_log(
+    status: str, reason: str, risk_payload: dict, portfolio: dict, *, verified: bool
+) -> dict:
+    """Build a SIGNED, no-trade envelope for the frontend + audit ledger.
+
+    Used for every runtime outcome where no trade executes: a broken chain
+    (CHAIN_REJECTED) or a structurally malformed payload (NO_ACTION). Mirrors
+    the EXECUTED log minus the transaction so the dashboard's rejection panel
+    renders gracefully instead of the process crashing.
+    """
+    rp = risk_payload if isinstance(risk_payload, dict) else {}
+    return sign_payload({
+        "agent": AGENT_NAME,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "status": status,
+        "reason": reason,
+        "chain_of_trust": {
+            "oracle_payload_id": rp.get("parent_payload_id"),
+            "analyst_payload_id": rp.get("payload_id"),
+            "verified": verified,
+        },
+        "portfolio": portfolio,
+    })
+
+
 def execute_rebalance(
     risk_payload: dict, portfolio: dict | None = None, *, verified: bool = False
 ) -> dict:
@@ -292,29 +358,53 @@ class PortfolioAdapter(SimpleAdapter):
             )
             return
 
-        risk_payload = envelope["payload"]
+        risk_payload = envelope.get("payload")
 
-        # Gate: independently verify the FULL chain of trust before any trade.
-        # A broken signature or linkage means we refuse to act — the same
-        # structural-halt posture the Analyst uses for the trust gate.
-        ok, reason = verify_chain(risk_payload)
-        if not ok:
-            execution_log = sign_payload({
-                "agent": AGENT_NAME,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "status": "CHAIN_REJECTED",
-                "reason": f"Chain verification failed: {reason}",
-                "chain_of_trust": {
-                    "oracle_payload_id": risk_payload.get("parent_payload_id"),
-                    "analyst_payload_id": risk_payload.get("payload_id"),
-                    "verified": False,
-                },
-                "portfolio": self.portfolio,
-            })
+        if not isinstance(risk_payload, dict):
+            # A well-formed envelope whose payload isn't a JSON object — there is
+            # no chain to verify and nothing to trade on.
+            execution_log = _refusal_log(
+                "NO_ACTION",
+                "Malformed envelope: 'payload' is missing or not a JSON object.",
+                {}, self.portfolio, verified=False,
+            )
         else:
-            execution_log = execute_rebalance(risk_payload, self.portfolio, verified=True)
-            if "portfolio_after" in execution_log:
-                self.portfolio = dict(execution_log["portfolio_after"])
+            # Gate 1 — integrity: independently verify the FULL chain of trust
+            # before any trade. A broken signature or linkage means we refuse to
+            # act — the same structural-halt posture the Analyst uses.
+            ok, reason = verify_chain(risk_payload)
+            if not ok:
+                execution_log = _refusal_log(
+                    "CHAIN_REJECTED", f"Chain verification failed: {reason}",
+                    risk_payload, self.portfolio, verified=False,
+                )
+            else:
+                # Gate 2 — usability: a validly-signed payload can still be
+                # structurally malformed. Validate the fields the executor reads
+                # by hard key access, then run it inside a crash-insurance
+                # try/except so no malformed input can take down the process.
+                valid, vreason = _validate_risk_payload(risk_payload)
+                if not valid:
+                    execution_log = _refusal_log(
+                        "NO_ACTION", f"Risk Payload rejected: {vreason}",
+                        risk_payload, self.portfolio, verified=True,
+                    )
+                else:
+                    try:
+                        execution_log = execute_rebalance(
+                            risk_payload, self.portfolio, verified=True
+                        )
+                    except (KeyError, ValueError, TypeError) as exc:
+                        execution_log = _refusal_log(
+                            "NO_ACTION",
+                            f"Executor aborted on malformed payload: "
+                            f"{type(exc).__name__}: {exc}",
+                            risk_payload, self.portfolio, verified=True,
+                        )
+
+        # Only a successful rebalance produces a new book; refusals leave it as-is.
+        if isinstance(execution_log.get("portfolio_after"), dict):
+            self.portfolio = dict(execution_log["portfolio_after"])
 
         log_envelope = {
             "kind": "execution_log",
