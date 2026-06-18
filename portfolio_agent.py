@@ -370,6 +370,29 @@ def _parse_envelope(content: str) -> dict | None:
     return None
 
 
+# Plain-language sign-off keywords. A fund manager in the Band web UI should be
+# able to type "approve" (or "reject") instead of hand-crafting a JSON envelope.
+# Reject words are checked first so "do not approve / reject" resolves to REJECT.
+_REJECT_WORDS = ("reject", "rejected", "veto", "vetoed", "deny", "denied", "decline", "declined")
+_APPROVE_WORDS = ("approve", "approved")
+
+
+def _parse_text_decision(content: str) -> str | None:
+    """Map a free-text human message to APPROVE / REJECT, or None if neither.
+
+    Only used for messages from the human fund manager (never agent-to-agent),
+    so it cannot loosen the strict JSON contract used between agents.
+    """
+    if not isinstance(content, str):
+        return None
+    text = content.lower()
+    if any(w in text for w in _REJECT_WORDS):
+        return "REJECT"
+    if any(w in text for w in _APPROVE_WORDS):
+        return "APPROVE"
+    return None
+
+
 class PortfolioAdapter(SimpleAdapter):
     """Band participant: executes capped rebalances on APPROVED Risk Payloads."""
 
@@ -475,6 +498,48 @@ class PortfolioAdapter(SimpleAdapter):
                 risk_payload, self.portfolio, verified=True,
             )
 
+    async def _handle_text_decision(
+        self, decision: str, tools: Any, msg: PlatformMessage
+    ) -> None:
+        """Resolve a plain-language APPROVE/REJECT against the latest pending trade.
+
+        Fund-manager UX: if there is nothing to act on, reply politely and do
+        nothing; otherwise resolve the most recent PENDING_APPROVAL trade by
+        reusing the same `_handle_approval` path as the JSON contract, and note
+        if other pending trades still need a decision.
+        """
+        verb = "approve" if decision == "APPROVE" else "reject"
+        if not self.pending_trades:
+            await tools.send_message(
+                content=(
+                    f"@{self.fund_manager_handle} There are no trades awaiting "
+                    f"approval right now, so there is nothing to {verb}."
+                ),
+                mentions=[self.fund_manager_handle],
+            )
+            return
+
+        # Most recently proposed trade is the one a bare "approve" refers to.
+        trade_id = list(self.pending_trades)[-1]
+        synthetic = {
+            "kind": "approval_response",
+            "payload": {"status": decision, "trade_id": trade_id},
+        }
+        await self._finalize(self._handle_approval(synthetic), tools, msg)
+
+        # If the manager had several trades queued, a single word only resolved
+        # one — tell them how many remain so nothing is silently left hanging.
+        remaining = len(self.pending_trades)
+        if remaining:
+            await tools.send_message(
+                content=(
+                    f"@{self.fund_manager_handle} Note: {remaining} other "
+                    f"trade(s) still await your decision. Reply per trade, or "
+                    "send a JSON approval_response with the specific trade_id."
+                ),
+                mentions=[self.fund_manager_handle],
+            )
+
     async def _finalize(self, execution_log: dict, tools: Any, msg: PlatformMessage) -> None:
         """Commit any new book, broadcast the log, and persist snapshot + ledger."""
         # Only a committed trade carries a new book; refusals/PENDING leave it as-is.
@@ -529,6 +594,19 @@ class PortfolioAdapter(SimpleAdapter):
         ):
             await self._finalize(self._handle_approval(envelope), tools, msg)
             return
+
+        # Natural-language sign-off from the human (Band web UI). A fund manager
+        # shouldn't have to type JSON — accept a plain "approve" / "reject" and
+        # resolve it against the most recent PENDING_APPROVAL trade. Gated on the
+        # sender being the fund manager, so agent-to-agent traffic still requires
+        # the strict JSON contract (only risk_payload reaches the executor below).
+        if msg.sender_name == self.fund_manager_handle and (
+            not envelope or envelope.get("kind") != "risk_payload"
+        ):
+            decision = _parse_text_decision(msg.content)
+            if decision is not None:
+                await self._handle_text_decision(decision, tools, msg)
+                return
 
         if not envelope or envelope.get("kind") != "risk_payload":
             await tools.send_message(
