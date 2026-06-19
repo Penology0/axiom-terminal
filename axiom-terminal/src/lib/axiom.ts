@@ -1,9 +1,10 @@
-import { readFile } from "node:fs/promises";
-import path from "node:path";
-
 /**
  * Shape of ../axiom_state.json, emitted by the autonomous portfolio agent.
  * Mirrors the `execution_log` envelope produced by the backend.
+ *
+ * NOTE: this module is intentionally free of Node-only imports (no `node:fs`)
+ * so the types and pure theme constants can be imported from BOTH server and
+ * client components. The filesystem reader lives in `axiom.server.ts`.
  */
 export type Sector = "Tech" | "Energy" | "Healthcare" | "Bonds" | "Cash";
 
@@ -174,27 +175,3 @@ export const TIER_THEME: Record<
   },
 };
 
-/**
- * Resolve the state file. The backend writes it one level above the app
- * (`../axiom_state.json`); allow an override via AXIOM_STATE_PATH for deploys.
- */
-function resolveStatePath(): string {
-  return (
-    process.env.AXIOM_STATE_PATH ??
-    path.join(process.cwd(), "..", "axiom_state.json")
-  );
-}
-
-/**
- * Read and parse the latest execution log. Returns `null` when the file is
- * absent or malformed so the UI can render a graceful "awaiting signal" state
- * instead of crashing the route.
- */
-export async function readAxiomState(): Promise<AxiomState | null> {
-  try {
-    const raw = await readFile(resolveStatePath(), "utf-8");
-    return JSON.parse(raw) as AxiomState;
-  } catch {
-    return null;
-  }
-}
