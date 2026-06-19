@@ -1,0 +1,7 @@
+# Keep Vercel from treating the autonomous Band SDK backend as Serverless
+# Functions. Only the Next.js frontend (axiom-terminal/) should be built.
+*.py
+.venv
+requirements.txt
+axiom_state.json
+axiom_ledger.jsonl
